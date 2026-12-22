@@ -1,0 +1,47 @@
+-- | A client lets its custodian set assets aside for trades, up to a limit, without handing over ownership.
+module Novation.Custody where
+
+import Novation.Holding
+
+template CustodyAgreement
+  with
+    client : Party
+    custodian : Party
+    regulator : Party
+    instrument : Text
+    perTradeLimit : Decimal
+  where
+    signatory client, custodian
+    observer regulator
+    ensure perTradeLimit > 0.0
+
+    -- | The custodian acts with the client's authority, inside the limit. It can lock, but never transfer.
+    nonconsuming choice Custody_LockAsset : (ContractId TokenizedAsset, Optional (ContractId TokenizedAsset))
+      with
+        assetCid : ContractId TokenizedAsset
+        lockQuantity : Decimal
+        newLock : Lock
+      controller custodian
+      do
+        asset <- fetch assetCid
+        assertMsg "Asset belongs to another client" (asset.owner == client)
+        assertMsg "Asset is held with another custodian" (asset.custodian == custodian)
+        assertMsg "Agreement does not cover this instrument" (asset.instrument == instrument)
+        assertMsg "Above the custodian's per-trade limit" (lockQuantity <= perTradeLimit)
+        exercise assetCid Asset_Lock with ..
+
+    choice Custody_Terminate : ()
+      with actor : Party
+      controller actor
+      do assertMsg "Only the client or custodian can end this" (actor `elem` [client, custodian])
+
+template CustodyOffer
+  with
+    proposed : CustodyAgreement
+  where
+    signatory proposed.client
+    observer proposed.custodian
+
+    choice Custody_Accept : ContractId CustodyAgreement
+      controller proposed.custodian
+      do create proposed
