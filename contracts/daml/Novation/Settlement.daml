@@ -1,0 +1,118 @@
+-- | From proposal to receipt: both legs of a trade move in one transaction, or neither does.
+module Novation.Settlement where
+
+import Novation.Compliance
+import Novation.Holding
+
+data Terms = Terms with
+    settlementId : Text
+    seller : Party
+    buyer : Party
+    agent : Party               -- ^ runs settlement, and can't change the terms
+    verifier : Party
+    regulator : Party
+    issuer : Party
+    instrument : Text
+    quantity : Decimal
+    bank : Party
+    currency : Text
+    unitPrice : Decimal
+    settleBy : Time
+  deriving (Eq, Show)
+
+total : Terms -> Decimal
+total t = t.quantity * t.unitPrice
+
+-- | The seller's offer, backed by assets already set aside.
+template TradeProposal
+  with
+    terms : Terms
+    assetCid : ContractId TokenizedAsset
+  where
+    signatory terms.seller
+    observer terms.buyer
+    ensure terms.quantity > 0.0 && terms.unitPrice > 0.0 && terms.seller /= terms.buyer
+
+    -- | The buyer accepts with cash set aside. Both sides are checked against the terms here.
+    choice Proposal_Accept : ContractId SettlementInstruction
+      with cashCid : ContractId StablecoinHolding
+      controller terms.buyer
+      do
+        asset <- fetch assetCid
+        cash <- fetch cashCid
+        requireAsset terms asset
+        requireCash terms cash
+        create SettlementInstruction with ..
+
+    choice Proposal_Reject : ()
+      controller terms.buyer
+      do pure ()
+
+    choice Proposal_Withdraw : ()
+      controller terms.seller
+      do pure ()
+
+requireAsset : Terms -> TokenizedAsset -> Update ()
+requireAsset terms asset = do
+  assertMsg "Asset is not the seller's" (asset.owner == terms.seller)
+  assertMsg "Asset does not match the trade" $
+    asset.instrument == terms.instrument && asset.issuer == terms.issuer && asset.quantity == terms.quantity
+  requireLockedFor terms.settlementId asset.lock
+
+requireCash : Terms -> StablecoinHolding -> Update ()
+requireCash terms cash = do
+  assertMsg "Cash is not the buyer's" (cash.owner == terms.buyer)
+  assertMsg "Cash does not match the trade" $
+    cash.bank == terms.bank && cash.currency == terms.currency && cash.amount == total terms
+  requireLockedFor terms.settlementId cash.lock
+
+-- | A matched trade that both sides have signed, ready for the agent to settle.
+template SettlementInstruction
+  with
+    terms : Terms
+    assetCid : ContractId TokenizedAsset
+    cashCid : ContractId StablecoinHolding
+  where
+    signatory terms.seller, terms.buyer
+    observer terms.agent, terms.verifier, terms.regulator
+
+    -- | Atomic delivery versus payment. The issuer sees only the asset move, the bank only the cash.
+    choice Instruction_Settle : ContractId SettlementReceipt
+      with
+        attestationCid : ContractId ComplianceAttestation
+        buyerCredentialCid : ContractId InvestorCredential
+      controller terms.agent
+      do
+        now <- getTime
+        assertMsg "Settlement deadline has passed" (now < terms.settleBy)
+        attestation <- fetch attestationCid
+        assertMsg "Attestation is for a different trade" $
+          attestation.settlementId == terms.settlementId
+            && attestation.seller == terms.seller && attestation.buyer == terms.buyer
+        assertMsg "Attestation is from the wrong verifier" (attestation.verifier == terms.verifier)
+        assertMsg "Compliance did not approve this trade" attestation.approved
+        _ <- exercise assetCid Asset_Transfer with
+          newOwner = terms.buyer
+          credentialCid = buyerCredentialCid
+          settlementId = Some terms.settlementId
+        _ <- exercise cashCid Cash_Transfer with
+          newOwner = terms.seller
+          settlementId = Some terms.settlementId
+        create SettlementReceipt with settledAt = now; ..
+
+    -- | Calls the trade off and gives both sides their holdings back.
+    choice Instruction_Cancel : (ContractId TokenizedAsset, ContractId StablecoinHolding)
+      controller terms.agent
+      do
+        asset <- exercise assetCid Asset_Unlock
+        cash <- exercise cashCid Cash_Unlock
+        pure (asset, cash)
+
+-- | The audit record. It outlives the holdings, which may have moved on since.
+template SettlementReceipt
+  with
+    terms : Terms
+    settledAt : Time
+  where
+    signatory terms.seller, terms.buyer, terms.agent
+    observer terms.regulator
