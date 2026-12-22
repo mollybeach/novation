@@ -1,0 +1,56 @@
+-- | Who may hold a regulated asset, and the sign-off a trade needs before it can settle.
+module Novation.Compliance where
+
+import DA.Action (unless)
+
+-- | What an issuer requires of anyone who holds its asset.
+data EligibilityRules = EligibilityRules with
+    verifier : Party            -- ^ whose credentials the issuer accepts
+    jurisdictions : [Text]      -- ^ where holders may be based
+    accreditedOnly : Bool
+  deriving (Eq, Show)
+
+-- | KYC/AML result for one investor. Holds the outcome only: the documents stay off the ledger.
+template InvestorCredential
+  with
+    verifier : Party
+    investor : Party
+    relyingParties : [Party]    -- ^ e.g. the settlement agent, who has to present it
+    jurisdiction : Text
+    accredited : Bool
+    expiresAt : Time
+  where
+    signatory verifier
+    observer investor, relyingParties
+
+    -- | The verifier withdraws eligibility. Settlement that needs this credential fails from then on.
+    choice Credential_Revoke : ()
+      controller verifier
+      do pure ()
+
+-- | Compliance sign-off for one specific trade.
+template ComplianceAttestation
+  with
+    verifier : Party
+    settlementId : Text
+    seller : Party
+    buyer : Party
+    agent : Party
+    regulator : Party
+    approved : Bool
+    note : Text
+  where
+    signatory verifier
+    observer seller, buyer, agent, regulator
+
+-- | Fails unless the credential belongs to this investor and meets the issuer's rules right now.
+requireEligible : EligibilityRules -> Party -> ContractId InvestorCredential -> Update ()
+requireEligible rules investor credentialCid = do
+  credential <- fetch credentialCid
+  now <- getTime
+  assertMsg "Credential belongs to someone else" (credential.investor == investor)
+  assertMsg "Credential is from a verifier the issuer does not accept" (credential.verifier == rules.verifier)
+  assertMsg "Credential has expired" (now < credential.expiresAt)
+  assertMsg "Investor's jurisdiction is not allowed" (credential.jurisdiction `elem` rules.jurisdictions)
+  unless (not rules.accreditedOnly) $
+    assertMsg "Investor is not accredited" credential.accredited
