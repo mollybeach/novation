@@ -1,0 +1,430 @@
+-- | One bond trade, end to end, and every way it should be refused.
+module Test.Settlement where
+
+import DA.Assert ((===))
+import DA.Date (Month(..), date)
+import DA.Optional (fromSome, isNone, isSome)
+import DA.Time (addRelTime, days, hours, time)
+import Daml.Script
+
+import Novation.Compliance
+import Novation.Custody
+import Novation.Holding
+import Novation.Settlement
+
+data World = World with
+    issuer : Party
+    bank : Party
+    seller : Party
+    buyer : Party
+    agent : Party
+    verifier : Party
+    custodian : Party
+    regulator : Party
+    outsider : Party
+    sellerCredential : ContractId InvestorCredential
+    buyerCredential : ContractId InvestorCredential
+    bond : ContractId TokenizedAsset
+    cash : ContractId StablecoinHolding
+
+start : Time
+start = time (date 2026 Dec 22) 14 0 0
+
+rulesFor : Party -> EligibilityRules
+rulesFor verifier = EligibilityRules with verifier; jurisdictions = ["US", "GB"]; accreditedOnly = True
+
+-- | The seller holds 1,000 bonds and the buyer holds 500,000 in simulated cash.
+setup : Script World
+setup = do
+  setTime start
+  issuer <- allocateParty "Issuer"
+  bank <- allocateParty "Bank"
+  seller <- allocateParty "Seller"
+  buyer <- allocateParty "Buyer"
+  agent <- allocateParty "Agent"
+  verifier <- allocateParty "Verifier"
+  custodian <- allocateParty "Custodian"
+  regulator <- allocateParty "Regulator"
+  outsider <- allocateParty "Outsider"
+  let credential investor = createCmd InvestorCredential with
+        verifier; investor; relyingParties = [agent]
+        jurisdiction = "US"; accredited = True; expiresAt = addRelTime start (days 365)
+  sellerCredential <- submit verifier $ credential seller
+  buyerCredential <- submit verifier $ credential buyer
+  issuance <- submit issuer $ createCmd IssuanceOffer with
+    asset = TokenizedAsset with
+      issuer; owner = seller; custodian; regulator
+      instrument = "UST-2Y"; quantity = 1000.0; rules = rulesFor verifier; lock = None
+  bond <- submit seller $ exerciseCmd issuance Issuance_Accept with credentialCid = sellerCredential
+  mint <- submit bank $ createCmd MintOffer with
+    cash = StablecoinHolding with
+      bank; owner = buyer; regulator; currency = "USD"; amount = 500000.0; lock = None
+  cash <- submit buyer $ exerciseCmd mint Mint_Accept
+  pure World with ..
+
+termsOf : World -> Terms
+termsOf w = Terms with
+  settlementId = "TRADE-1"; seller = w.seller; buyer = w.buyer; agent = w.agent
+  verifier = w.verifier; regulator = w.regulator; issuer = w.issuer
+  instrument = "UST-2Y"; quantity = 400.0; bank = w.bank; currency = "USD"; unitPrice = 100.0
+  settleBy = addRelTime start (hours 4)
+
+lockOf : World -> Lock
+lockOf w = Lock with
+  settlementId = "TRADE-1"; holders = [w.seller, w.buyer, w.agent]; expiresAt = addRelTime start (hours 8)
+
+-- | Both sides have locked their leg and signed.
+matched : World -> Script (ContractId SettlementInstruction)
+matched w = do
+  let terms = termsOf w
+  (assetCid, _) <- submit w.seller $ exerciseCmd w.bond Asset_Lock with lockQuantity = 400.0; newLock = lockOf w
+  proposal <- submit w.seller $ createCmd TradeProposal with ..
+  (cashCid, _) <- submit w.buyer $ exerciseCmd w.cash Cash_Lock with lockAmount = 40000.0; newLock = lockOf w
+  submit w.buyer $ exerciseCmd proposal Proposal_Accept with cashCid
+
+attest : World -> Bool -> Script (ContractId ComplianceAttestation)
+attest w approved = submit w.verifier $ createCmd ComplianceAttestation with
+  verifier = w.verifier; settlementId = "TRADE-1"; seller = w.seller; buyer = w.buyer
+  agent = w.agent; regulator = w.regulator; approved; note = "Screened"
+
+bondsOf, cashOf : Party -> Script Decimal
+bondsOf p = do
+  held <- query @TokenizedAsset p
+  pure $ sum [a.quantity | (_, a) <- held, a.owner == p]
+cashOf p = do
+  held <- query @StablecoinHolding p
+  pure $ sum [c.amount | (_, c) <- held, c.owner == p]
+
+-- | Nothing has moved: used after every refusal.
+assertUnmoved : World -> Script ()
+assertUnmoved w = do
+  bondsOf w.seller >>= (=== 1000.0)
+  bondsOf w.buyer >>= (=== 0.0)
+  cashOf w.seller >>= (=== 0.0)
+  cashOf w.buyer >>= (=== 500000.0)
+
+settleFails : World -> ContractId SettlementInstruction -> ContractId ComplianceAttestation -> ContractId InvestorCredential -> Script ()
+settleFails w instruction attestationCid buyerCredentialCid = do
+  submitMustFail w.agent $ exerciseCmd instruction Instruction_Settle with ..
+  assertUnmoved w
+
+-- THE TRADE ------------------------------------------------------------------
+
+settlesBothLegsTogether : Script ()
+settlesBothLegsTogether = script do
+  w <- setup
+  instruction <- matched w
+  attestationCid <- attest w True
+  receiptCid <- submit w.agent $ exerciseCmd instruction Instruction_Settle with
+    attestationCid; buyerCredentialCid = w.buyerCredential
+  bondsOf w.seller >>= (=== 600.0)
+  bondsOf w.buyer >>= (=== 400.0)
+  cashOf w.seller >>= (=== 40000.0)
+  cashOf w.buyer >>= (=== 460000.0)
+  receipt <- fromSome <$> queryContractId w.regulator receiptCid
+  receipt.terms === termsOf w
+  receipt.settledAt === start
+  -- the same trade can't settle twice
+  submitMustFail w.agent $ exerciseCmd instruction Instruction_Settle with
+    attestationCid; buyerCredentialCid = w.buyerCredential
+
+-- | Settled holdings are free to use again.
+settledHoldingsAreUnlocked : Script ()
+settledHoldingsAreUnlocked = script do
+  w <- setup
+  instruction <- matched w
+  attestationCid <- attest w True
+  _ <- submit w.agent $ exerciseCmd instruction Instruction_Settle with attestationCid; buyerCredentialCid = w.buyerCredential
+  held <- query @TokenizedAsset w.buyer
+  assertMsg "Buyer's bonds are still locked" $ all (\(_, a) -> a.owner /= w.buyer || isNone a.lock) held
+
+-- REFUSALS -------------------------------------------------------------------
+
+refusesWithoutApproval : Script ()
+refusesWithoutApproval = script do
+  w <- setup
+  instruction <- matched w
+  rejected <- attest w False
+  settleFails w instruction rejected w.buyerCredential
+
+refusesAttestationForAnotherTrade : Script ()
+refusesAttestationForAnotherTrade = script do
+  w <- setup
+  instruction <- matched w
+  other <- submit w.verifier $ createCmd ComplianceAttestation with
+    verifier = w.verifier; settlementId = "TRADE-2"; seller = w.seller; buyer = w.buyer
+    agent = w.agent; regulator = w.regulator; approved = True; note = ""
+  settleFails w instruction other w.buyerCredential
+
+refusesSelfMadeAttestation : Script ()
+refusesSelfMadeAttestation = script do
+  w <- setup
+  instruction <- matched w
+  forged <- submit w.agent $ createCmd ComplianceAttestation with
+    verifier = w.agent; settlementId = "TRADE-1"; seller = w.seller; buyer = w.buyer
+    agent = w.agent; regulator = w.regulator; approved = True; note = ""
+  settleFails w instruction forged w.buyerCredential
+
+refusesRevokedCredential : Script ()
+refusesRevokedCredential = script do
+  w <- setup
+  instruction <- matched w
+  attestationCid <- attest w True
+  submit w.verifier $ exerciseCmd w.buyerCredential Credential_Revoke
+  settleFails w instruction attestationCid w.buyerCredential
+
+refusesSomeoneElsesCredential : Script ()
+refusesSomeoneElsesCredential = script do
+  w <- setup
+  instruction <- matched w
+  attestationCid <- attest w True
+  settleFails w instruction attestationCid w.sellerCredential
+
+refusesIneligibleBuyer : Script ()
+refusesIneligibleBuyer = script do
+  w <- setup
+  instruction <- matched w
+  attestationCid <- attest w True
+  let base = InvestorCredential with
+        verifier = w.verifier; investor = w.buyer; relyingParties = [w.agent]
+        jurisdiction = "US"; accredited = True; expiresAt = addRelTime start (days 1)
+  offshore <- submit w.verifier $ createCmd base with jurisdiction = "KY"
+  retail <- submit w.verifier $ createCmd base with accredited = False
+  expired <- submit w.verifier $ createCmd base with expiresAt = start
+  settleFails w instruction attestationCid offshore
+  settleFails w instruction attestationCid retail
+  settleFails w instruction attestationCid expired
+  -- a passing credential from a verifier the issuer never accepted
+  selfIssued <- submit w.agent $ createCmd base with verifier = w.agent
+  settleFails w instruction attestationCid selfIssued
+
+refusesAfterDeadline : Script ()
+refusesAfterDeadline = script do
+  w <- setup
+  instruction <- matched w
+  attestationCid <- attest w True
+  passTime (hours 4)
+  settleFails w instruction attestationCid w.buyerCredential
+
+onlyAgentSettles : Script ()
+onlyAgentSettles = script do
+  w <- setup
+  instruction <- matched w
+  attestationCid <- attest w True
+  submitMustFail w.seller $ exerciseCmd instruction Instruction_Settle with attestationCid; buyerCredentialCid = w.buyerCredential
+  submitMustFail w.buyer $ exerciseCmd instruction Instruction_Settle with attestationCid; buyerCredentialCid = w.buyerCredential
+  assertUnmoved w
+
+-- | The buyer can't accept with too little cash, or with cash that isn't locked for this trade.
+refusesWrongCash : Script ()
+refusesWrongCash = script do
+  w <- setup
+  let terms = termsOf w
+  (assetCid, _) <- submit w.seller $ exerciseCmd w.bond Asset_Lock with lockQuantity = 400.0; newLock = lockOf w
+  proposal <- submit w.seller $ createCmd TradeProposal with ..
+  submitMustFail w.buyer $ exerciseCmd proposal Proposal_Accept with cashCid = w.cash
+  (short, change) <- submit w.buyer $ exerciseCmd w.cash Cash_Lock with lockAmount = 39999.0; newLock = lockOf w
+  submitMustFail w.buyer $ exerciseCmd proposal Proposal_Accept with cashCid = short
+  (otherTrade, _) <- submit w.buyer $ exerciseCmd (fromSome change) Cash_Lock with
+    lockAmount = 40000.0; newLock = (lockOf w) with settlementId = "TRADE-2"
+  submitMustFail w.buyer $ exerciseCmd proposal Proposal_Accept with cashCid = otherTrade
+
+-- LOCKS ----------------------------------------------------------------------
+
+lockedAssetsCantMoveElsewhere : Script ()
+lockedAssetsCantMoveElsewhere = script do
+  w <- setup
+  (locked, _) <- submit w.seller $ exerciseCmd w.bond Asset_Lock with lockQuantity = 400.0; newLock = lockOf w
+  submitMustFail (actAs [w.seller, w.buyer, w.agent]) $ exerciseCmd locked Asset_Transfer with
+    newOwner = w.buyer; credentialCid = w.buyerCredential; settlementId = None
+  submitMustFail w.seller $ exerciseCmd locked Asset_Redeem
+  submitMustFail w.seller $ exerciseCmd locked Asset_Lock with lockQuantity = 1.0; newLock = lockOf w
+  -- the seller can't back out alone, or early
+  submitMustFail w.seller $ exerciseCmd locked Asset_Unlock
+  submitMustFail w.seller $ exerciseCmd locked Asset_UnlockExpired
+  submitMustFail w.seller $ exerciseCmd w.bond Asset_Lock with lockQuantity = 1.0; newLock = lockOf w
+
+-- | If the agent disappears, both sides get their holdings back once the lock runs out.
+expiredLocksReleaseThemselves : Script ()
+expiredLocksReleaseThemselves = script do
+  w <- setup
+  instruction <- matched w
+  Some i <- queryContractId w.agent instruction
+  passTime (hours 8)
+  _ <- submit w.seller $ exerciseCmd i.assetCid Asset_UnlockExpired
+  _ <- submit w.buyer $ exerciseCmd i.cashCid Cash_UnlockExpired
+  assertUnmoved w
+
+-- | A lock that has run out can't be used, even if the trade's own deadline is later.
+expiredLockCantSettle : Script ()
+expiredLockCantSettle = script do
+  w <- setup
+  let terms = (termsOf w) with settleBy = addRelTime start (hours 12)
+  (assetCid, _) <- submit w.seller $ exerciseCmd w.bond Asset_Lock with lockQuantity = 400.0; newLock = lockOf w
+  proposal <- submit w.seller $ createCmd TradeProposal with ..
+  (cashCid, _) <- submit w.buyer $ exerciseCmd w.cash Cash_Lock with lockAmount = 40000.0; newLock = lockOf w
+  instruction <- submit w.buyer $ exerciseCmd proposal Proposal_Accept with cashCid
+  attestationCid <- attest w True
+  passTime (hours 9)
+  settleFails w instruction attestationCid w.buyerCredential
+
+cancelReturnsBothLegs : Script ()
+cancelReturnsBothLegs = script do
+  w <- setup
+  instruction <- matched w
+  submitMustFail w.seller $ exerciseCmd instruction Instruction_Cancel
+  (assetCid, cashCid) <- submit w.agent $ exerciseCmd instruction Instruction_Cancel
+  submitMustFail w.seller $ exerciseCmd assetCid Asset_UnlockExpired
+  submitMustFail (actAs w.seller) $ exerciseCmd assetCid Asset_Unlock
+  Some asset <- queryContractId w.seller assetCid
+  Some cash <- queryContractId w.buyer cashCid
+  asset.lock === None
+  cash.lock === None
+  assertUnmoved w
+
+cantLockMoreThanHeld : Script ()
+cantLockMoreThanHeld = script do
+  w <- setup
+  submitMustFail w.seller $ exerciseCmd w.bond Asset_Lock with lockQuantity = 1000.1; newLock = lockOf w
+  submitMustFail w.seller $ exerciseCmd w.bond Asset_Lock with lockQuantity = 0.0; newLock = lockOf w
+  submitMustFail w.seller $ exerciseCmd w.bond Asset_Lock with lockQuantity = -5.0; newLock = lockOf w
+  submitMustFail w.buyer $ exerciseCmd w.cash Cash_Lock with lockAmount = 500000.1; newLock = lockOf w
+
+-- PRIVACY --------------------------------------------------------------------
+
+-- | Each party's node receives only its own part of the trade.
+everyoneSeesOnlyTheirPart : Script ()
+everyoneSeesOnlyTheirPart = script do
+  w <- setup
+  instruction <- matched w
+  attestationCid <- attest w True
+  -- before settlement
+  queryContractId w.issuer instruction >>= assertHidden "issuer sees the trade terms"
+  queryContractId w.bank instruction >>= assertHidden "bank sees the trade terms"
+  queryContractId w.outsider instruction >>= assertHidden "outsider sees the trade terms"
+  receipt <- submit w.agent $ exerciseCmd instruction Instruction_Settle with attestationCid; buyerCredentialCid = w.buyerCredential
+  -- the issuer follows its bonds but never the price, the bank follows its cash but never the bonds
+  issuerCash <- query @StablecoinHolding w.issuer
+  length issuerCash === 0
+  bankBonds <- query @TokenizedAsset w.bank
+  length bankBonds === 0
+  queryContractId w.issuer receipt >>= assertHidden "issuer sees the receipt"
+  queryContractId w.bank receipt >>= assertHidden "bank sees the receipt"
+  outsiderBonds <- query @TokenizedAsset w.outsider
+  outsiderCash <- query @StablecoinHolding w.outsider
+  (length outsiderBonds, length outsiderCash) === (0, 0)
+  -- the regulator sees both legs and the receipt
+  seen <- queryContractId w.regulator receipt
+  assertMsg "Regulator can't see the receipt" (isSome seen)
+  regulatorBonds <- query @TokenizedAsset w.regulator
+  regulatorCash <- query @StablecoinHolding w.regulator
+  sum [a.quantity | (_, a) <- regulatorBonds] === 1000.0
+  sum [c.amount | (_, c) <- regulatorCash] === 500000.0
+  where
+    assertHidden what found = assertMsg ("Leak: " <> what) (isNone found)
+
+-- ISSUANCE, CUSTODY AND REDEMPTION -------------------------------------------
+
+issuanceNeedsEligibility : Script ()
+issuanceNeedsEligibility = script do
+  w <- setup
+  offer <- submit w.issuer $ createCmd IssuanceOffer with
+    asset = TokenizedAsset with
+      issuer = w.issuer; owner = w.buyer; custodian = w.custodian; regulator = w.regulator
+      instrument = "UST-2Y"; quantity = 5.0; rules = rulesFor w.verifier; lock = None
+  submitMustFail w.buyer $ exerciseCmd offer Issuance_Accept with credentialCid = w.sellerCredential
+  submitMustFail w.outsider $ exerciseCmd offer Issuance_Accept with credentialCid = w.buyerCredential
+  _ <- submit w.buyer $ exerciseCmd offer Issuance_Accept with credentialCid = w.buyerCredential
+  bondsOf w.buyer >>= (=== 5.0)
+
+-- | Nobody can print bonds or cash in someone else's name.
+nobodyCanForgeHoldings : Script ()
+nobodyCanForgeHoldings = script do
+  w <- setup
+  submitMustFail w.seller $ createCmd TokenizedAsset with
+    issuer = w.issuer; owner = w.seller; custodian = w.custodian; regulator = w.regulator
+    instrument = "UST-2Y"; quantity = 1.0; rules = rulesFor w.verifier; lock = None
+  submitMustFail w.buyer $ createCmd StablecoinHolding with
+    bank = w.bank; owner = w.buyer; regulator = w.regulator; currency = "USD"; amount = 1.0; lock = None
+
+custodianLocksWithinLimit : Script ()
+custodianLocksWithinLimit = script do
+  w <- setup
+  offer <- submit w.seller $ createCmd CustodyOffer with
+    proposed = CustodyAgreement with
+      client = w.seller; custodian = w.custodian; regulator = w.regulator
+      instrument = "UST-2Y"; perTradeLimit = 400.0
+  agreementCid <- submit w.custodian $ exerciseCmd offer Custody_Accept
+  submitMustFail w.custodian $ exerciseCmd agreementCid Custody_LockAsset with
+    assetCid = w.bond; lockQuantity = 400.1; newLock = lockOf w
+  submitMustFail w.custodian $ exerciseCmd w.bond Asset_Transfer with
+    newOwner = w.custodian; credentialCid = w.buyerCredential; settlementId = None
+  (locked, _) <- submit w.custodian $ exerciseCmd agreementCid Custody_LockAsset with
+    assetCid = w.bond; lockQuantity = 400.0; newLock = lockOf w
+  Some asset <- queryContractId w.seller locked
+  asset.owner === w.seller
+  submitMustFail w.outsider $ exerciseCmd agreementCid Custody_Terminate with actor = w.outsider
+  submitMustFail w.regulator $ exerciseCmd agreementCid Custody_Terminate with actor = w.regulator
+  submit w.seller $ exerciseCmd agreementCid Custody_Terminate with actor = w.seller
+  submitMustFail w.custodian $ exerciseCmd agreementCid Custody_LockAsset with
+    assetCid = w.bond; lockQuantity = 1.0; newLock = lockOf w
+
+-- | An agreement covers one client, one custodian and one instrument. Nothing else can be locked through it.
+custodyCoversOnlyWhatWasAgreed : Script ()
+custodyCoversOnlyWhatWasAgreed = script do
+  w <- setup
+  let agree client custodian instrument = do
+        offer <- submit client $ createCmd CustodyOffer with
+          proposed = CustodyAgreement with client; custodian; regulator = w.regulator; instrument; perTradeLimit = 400.0
+        submit custodian $ exerciseCmd offer Custody_Accept
+      tryLock custodian agreementCid = submitMustFail (actAs custodian <> readAs [w.seller, w.custodian]) $
+        exerciseCmd agreementCid Custody_LockAsset with assetCid = w.bond; lockQuantity = 1.0; newLock = lockOf w
+  agree w.seller w.custodian "UST-10Y" >>= tryLock w.custodian
+  agree w.seller w.outsider "UST-2Y" >>= tryLock w.outsider
+  agree w.buyer w.custodian "UST-2Y" >>= tryLock w.custodian
+
+redemptionPaysTheHolder : Script ()
+redemptionPaysTheHolder = script do
+  w <- setup
+  claim <- submit w.seller $ exerciseCmd w.bond Asset_Redeem
+  bondsOf w.seller >>= (=== 0.0)
+  let fund amount = do
+        mint <- submit w.bank $ createCmd MintOffer with
+          cash = StablecoinHolding with
+            bank = w.bank; owner = w.issuer; regulator = w.regulator; currency = "USD"; amount; lock = None
+        submit w.issuer $ exerciseCmd mint Mint_Accept
+  short <- fund 99999.0
+  submitMustFail w.issuer $ exerciseCmd claim Redemption_Pay with cashCid = short; redemptionPrice = 100.0
+  full <- fund 100000.0
+  _ <- submit w.issuer $ exerciseCmd claim Redemption_Pay with cashCid = full; redemptionPrice = 100.0
+  cashOf w.seller >>= (=== 100000.0)
+
+-- | A claim can only be paid with the issuer's own cash, not a holder's.
+redemptionUsesTheIssuersCash : Script ()
+redemptionUsesTheIssuersCash = script do
+  w <- setup
+  (bond, _) <- submit w.seller $ exerciseCmd w.bond Asset_Lock with lockQuantity = 1000.0; newLock = lockOf w
+  submitMustFail w.seller $ exerciseCmd bond Asset_Redeem
+  freed <- submit (actAs [w.seller, w.buyer, w.agent]) $ exerciseCmd bond Asset_Unlock
+  claim <- submit w.seller $ exerciseCmd freed Asset_Redeem
+  submitMustFail (actAs w.issuer <> readAs w.buyer) $ exerciseCmd claim Redemption_Pay with cashCid = w.cash; redemptionPrice = 500.0
+
+-- | Holdings can't be created already locked, locked twice, or unlocked when they aren't locked.
+locksFollowTheRules : Script ()
+locksFollowTheRules = script do
+  w <- setup
+  offer <- submit w.issuer $ createCmd IssuanceOffer with
+    asset = TokenizedAsset with
+      issuer = w.issuer; owner = w.buyer; custodian = w.custodian; regulator = w.regulator
+      instrument = "UST-2Y"; quantity = 5.0; rules = rulesFor w.verifier; lock = Some (lockOf w)
+  submitMustFail w.buyer $ exerciseCmd offer Issuance_Accept with credentialCid = w.buyerCredential
+  mint <- submit w.bank $ createCmd MintOffer with
+    cash = StablecoinHolding with
+      bank = w.bank; owner = w.buyer; regulator = w.regulator; currency = "USD"; amount = 5.0; lock = Some (lockOf w)
+  submitMustFail w.buyer $ exerciseCmd mint Mint_Accept
+  submitMustFail w.seller $ exerciseCmd w.bond Asset_Unlock
+  submitMustFail w.buyer $ exerciseCmd w.cash Cash_Unlock
+  submitMustFail w.seller $ exerciseCmd w.bond Asset_UnlockExpired
+  (locked, _) <- submit w.buyer $ exerciseCmd w.cash Cash_Lock with lockAmount = 100.0; newLock = lockOf w
+  submitMustFail w.buyer $ exerciseCmd locked Cash_Lock with lockAmount = 1.0; newLock = lockOf w
+  submitMustFail (actAs [w.seller, w.buyer, w.agent]) $ exerciseCmd locked Cash_Transfer with newOwner = w.seller; settlementId = None
