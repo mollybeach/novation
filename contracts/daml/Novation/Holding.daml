@@ -1,0 +1,201 @@
+-- | The two things that change hands: a tokenized security and a simulated stablecoin.
+module Novation.Holding where
+
+import DA.Foldable (forA_)
+import DA.Optional (isNone)
+import Novation.Compliance
+
+-- | Sets a holding aside for one settlement. The counterparties can see it, and the owner can't spend it elsewhere.
+data Lock = Lock with
+    settlementId : Text
+    holders : [Party]           -- ^ all of them must agree to release it early
+    expiresAt : Time
+  deriving (Eq, Show)
+
+lockHolders : Optional Lock -> [Party]
+lockHolders = optional [] (.holders)
+
+-- | A lock can be used only by the settlement it was made for, and only before it expires.
+requireLockedFor : Text -> Optional Lock -> Update ()
+requireLockedFor settlementId lock = do
+  now <- getTime
+  case lock of
+    None -> abort "Holding is not locked for this settlement"
+    Some l -> do
+      assertMsg "Holding is locked for a different settlement" (l.settlementId == settlementId)
+      assertMsg "Lock has expired" (now < l.expiresAt)
+
+-- | A tokenized treasury or other financial instrument.
+template TokenizedAsset
+  with
+    issuer : Party
+    owner : Party
+    custodian : Party
+    regulator : Party
+    instrument : Text
+    quantity : Decimal
+    rules : EligibilityRules
+    lock : Optional Lock
+  where
+    signatory issuer, owner
+    observer custodian, regulator, lockHolders lock
+    ensure quantity > 0.0
+
+    -- | Sets aside exactly the quantity being sold. The rest comes back as change.
+    choice Asset_Lock : (ContractId TokenizedAsset, Optional (ContractId TokenizedAsset))
+      with
+        lockQuantity : Decimal
+        newLock : Lock
+      controller owner
+      do
+        assertMsg "Asset is already locked" (isNone lock)
+        assertMsg "Not enough of the asset" (lockQuantity <= quantity)
+        locked <- create this with quantity = lockQuantity; lock = Some newLock
+        change <- if lockQuantity == quantity then pure None
+                  else Some <$> create this with quantity = quantity - lockQuantity
+        pure (locked, change)
+
+    -- | Everyone the lock protects agrees to let it go (a cancelled trade).
+    choice Asset_Unlock : ContractId TokenizedAsset
+      controller owner :: lockHolders lock
+      do
+        assertMsg "Asset is not locked" (not (isNone lock))
+        create this with lock = None
+
+    -- | The owner takes the asset back once the lock has run out, without needing anyone.
+    choice Asset_UnlockExpired : ContractId TokenizedAsset
+      controller owner
+      do
+        requireExpired lock
+        create this with lock = None
+
+    -- | Changes owner. The issuer's eligibility rules are checked here, so no route around them exists.
+    choice Asset_Transfer : ContractId TokenizedAsset
+      with
+        newOwner : Party
+        credentialCid : ContractId InvestorCredential
+        settlementId : Optional Text
+      controller owner :: newOwner :: lockHolders lock
+      do
+        case settlementId of
+          None -> assertMsg "Asset is locked for a settlement" (isNone lock)
+          Some sid -> requireLockedFor sid lock
+        requireEligible rules newOwner credentialCid
+        create this with owner = newOwner; lock = None
+
+    -- | Retires the asset and leaves the holder with a claim on the issuer.
+    choice Asset_Redeem : ContractId RedemptionClaim
+      controller owner
+      do
+        assertMsg "Asset is locked for a settlement" (isNone lock)
+        create RedemptionClaim with holder = owner; ..
+
+-- | Issuer's offer of new units. The investor accepts with a valid credential.
+template IssuanceOffer
+  with
+    asset : TokenizedAsset
+  where
+    signatory asset.issuer
+    observer asset.owner
+
+    choice Issuance_Accept : ContractId TokenizedAsset
+      with credentialCid : ContractId InvestorCredential
+      controller asset.owner
+      do
+        assertMsg "New units can't start out locked" (isNone asset.lock)
+        requireEligible asset.rules asset.owner credentialCid
+        create asset
+
+-- | Units already retired, waiting to be paid out.
+template RedemptionClaim
+  with
+    issuer : Party
+    holder : Party
+    regulator : Party
+    instrument : Text
+    quantity : Decimal
+  where
+    signatory issuer, holder
+    observer regulator
+
+    -- | The issuer pays the claim. Closing the claim and moving the cash happen together or not at all.
+    choice Redemption_Pay : ContractId StablecoinHolding
+      with
+        cashCid : ContractId StablecoinHolding
+        redemptionPrice : Decimal
+      controller issuer
+      do
+        cash <- fetch cashCid
+        assertMsg "Payment must come from the issuer" (cash.owner == issuer)
+        assertMsg "Payment does not match quantity x redemption price" (cash.amount == quantity * redemptionPrice)
+        exercise cashCid Cash_Transfer with newOwner = holder; settlementId = None
+
+-- | A simulated settlement currency. The bank that issues it sees payments, never what they paid for.
+template StablecoinHolding
+  with
+    bank : Party
+    owner : Party
+    regulator : Party
+    currency : Text
+    amount : Decimal
+    lock : Optional Lock
+  where
+    signatory bank, owner
+    observer regulator, lockHolders lock
+    ensure amount > 0.0
+
+    choice Cash_Lock : (ContractId StablecoinHolding, Optional (ContractId StablecoinHolding))
+      with
+        lockAmount : Decimal
+        newLock : Lock
+      controller owner
+      do
+        assertMsg "Cash is already locked" (isNone lock)
+        assertMsg "Not enough cash" (lockAmount <= amount)
+        locked <- create this with amount = lockAmount; lock = Some newLock
+        change <- if lockAmount == amount then pure None
+                  else Some <$> create this with amount = amount - lockAmount
+        pure (locked, change)
+
+    choice Cash_Unlock : ContractId StablecoinHolding
+      controller owner :: lockHolders lock
+      do
+        assertMsg "Cash is not locked" (not (isNone lock))
+        create this with lock = None
+
+    choice Cash_UnlockExpired : ContractId StablecoinHolding
+      controller owner
+      do
+        requireExpired lock
+        create this with lock = None
+
+    choice Cash_Transfer : ContractId StablecoinHolding
+      with
+        newOwner : Party
+        settlementId : Optional Text
+      controller owner :: newOwner :: lockHolders lock
+      do
+        case settlementId of
+          None -> assertMsg "Cash is locked for a settlement" (isNone lock)
+          Some sid -> requireLockedFor sid lock
+        create this with owner = newOwner; lock = None
+
+-- | The bank offers new stablecoins. The recipient accepts them.
+template MintOffer
+  with
+    cash : StablecoinHolding
+  where
+    signatory cash.bank
+    observer cash.owner
+
+    choice Mint_Accept : ContractId StablecoinHolding
+      controller cash.owner
+      do
+        assertMsg "New cash can't start out locked" (isNone cash.lock)
+        create cash
+
+requireExpired : Optional Lock -> Update ()
+requireExpired lock = do
+  now <- getTime
+  assertMsg "Holding is not locked" (not (isNone lock))
+  forA_ lock $ \l -> assertMsg "Lock has not expired yet" (now >= l.expiresAt)
