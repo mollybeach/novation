@@ -91,15 +91,16 @@ test('a late trade is refused, and the lock can\'t be released before it runs ou
 
 test('new units and cash can be issued, and redeemed for payment', async () => {
   const buyerCash = await cash('Buyer');
-  await flow.offerIssuance('Buyer', 'UST-10Y', '20');
-  const offer = only(await flow.contracts('Buyer'), 'IssuanceOffer').at(-1)!;
+  const instrument = `NOTE-${crypto.randomUUID().slice(0, 8)}`; // its own bond, so earlier use of the ledger doesn't matter
+  await flow.offerIssuance('Buyer', instrument, '20');
+  const offer = only(await flow.contracts('Buyer'), 'IssuanceOffer').find((c) => c.data.asset.instrument === instrument)!;
   await flow.acceptIssuance('Buyer', offer);
-  const held = only(await flow.contracts('Buyer'), 'TokenizedAsset').find((c) => c.data.instrument === 'UST-10Y' && c.data.owner === flow.parties.Buyer)!;
+  const held = only(await flow.contracts('Buyer'), 'TokenizedAsset').find((c) => c.data.instrument === instrument)!;
   await flow.redeem('Buyer', held);
-  const claim = only(await flow.contracts('Issuer'), 'RedemptionClaim').at(-1)!;
+  const claim = only(await flow.contracts('Issuer'), 'RedemptionClaim').find((c) => c.data.instrument === instrument)!;
   await expect(flow.payRedemption(claim, '101')).rejects.toThrow('exactly 2020 USD');
   await flow.offerMint('Issuer', '2020');
-  await flow.acceptMint('Issuer', only(await flow.contracts('Issuer'), 'MintOffer').at(-1)!);
+  await flow.acceptMint('Issuer', only(await flow.contracts('Issuer'), 'MintOffer').find((c) => sum([c.data.cash.amount]) === '2020')!);
   await flow.payRedemption(claim, '101');
   expect(await cash('Buyer')).toBe(sum([buyerCash, '2020']));
 });
